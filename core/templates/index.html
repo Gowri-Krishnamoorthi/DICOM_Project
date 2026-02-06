@@ -1,0 +1,485 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>DICOM Stack Viewer - 3D Volume Rendering</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <style>
+        body { background: #f8f9fa; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 20px; }
+        .navbar { background: linear-gradient(135deg, #667eea, #764ba2); }
+        .navbar-brand { font-weight: 600; color: white !important; }
+        #viewport { width: 100%; height: 620px; background: #000; border-radius: 8px; box-shadow: inset 0 0 20px rgba(0,0,0,0.8); }
+        .card { border: none; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+        .card-header { background: linear-gradient(135deg, #667eea, #764ba2); color: white; font-weight: 600; border-radius: 10px 10px 0 0; }
+        .instructions { background: #fff3cd; border-left: 4px solid #ffc107; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 0.95rem; }
+        .control-label { font-weight: 600; display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 0.95rem; }
+        .control-value { background: #e9ecef; padding: 4px 10px; border-radius: 6px; font-size: 0.9rem; }
+        .scrollable-list { max-height: 360px; overflow-y: auto; }
+        .scrollable-list::-webkit-scrollbar { width: 7px; }
+        .scrollable-list::-webkit-scrollbar-thumb { background: #888; border-radius: 4px; }
+        #status { transition: color 0.3s; min-width: 150px; }
+        .debug-info { background: #e3f2fd; padding: 10px; border-radius: 5px; font-size: 0.85rem; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+<nav class="navbar navbar-dark mb-4">
+    <div class="container-fluid">
+        <a class="navbar-brand" href="#">🏥 DICOM 3D Viewer (Three.js DVR)</a>
+    </div>
+</nav>
+
+<div class="container">
+    <div class="row g-4">
+        <div class="col-lg-3">
+            <div class="instructions mb-4">
+                <strong>✅ Controls (Works after series loads):</strong><br>
+                • <strong>Left drag</strong> → Rotate<br>
+                • <strong>Right drag / Wheel</strong> → Zoom<br>
+                • <strong>Middle drag</strong> → Pan<br>
+                • <strong>Sliders</strong> → Window/Level (real-time)
+            </div>
+
+            <!-- Upload -->
+            <div class="card mb-4">
+                <div class="card-header">📁 Upload DICOM Files</div>
+                <div class="card-body">
+                    <form id="uploadForm" enctype="multipart/form-data">
+                        {% csrf_token %}
+                        <input type="file" name="dicom_files" id="dicomFiles" multiple accept=".dcm,.dicom" class="form-control mb-3">
+                        <button type="submit" class="btn btn-primary w-100">🚀 Upload & Process</button>
+                    </form>
+                    <div id="uploadStatus" class="mt-2"></div>
+                </div>
+            </div>
+
+            <!-- Series List -->
+            <div class="card mb-4">
+                <div class="card-header d-flex justify-content-between">
+                    <span>📋 Available Series</span>
+                    <button id="refreshStudies" class="btn btn-sm btn-outline-light">🔄 Refresh</button>
+                </div>
+                <div class="card-body p-0">
+                    <div id="studyList" class="list-group list-group-flush scrollable-list p-3">
+                        <div class="text-center py-4 text-muted">
+                            <div class="spinner-border spinner-border-sm me-2"></div>
+                            Loading studies...
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Window/Level Controls -->
+            <div class="card">
+                <div class="card-header">🎛️ Window / Level (CT Presets)</div>
+                <div class="card-body">
+                    <div class="mb-3">
+                        <div class="control-label">
+                            <span>Center</span>
+                            <span class="control-value" id="centerValue">40</span>
+                        </div>
+                        <input type="range" id="windowCenter" class="form-range" min="-1000" max="2000" value="40" step="10">
+                    </div>
+                    <div class="mb-2">
+                        <div class="control-label">
+                            <span>Width</span>
+                            <span class="control-value" id="widthValue">400</span>
+                        </div>
+                        <input type="range" id="windowWidth" class="form-range" min="50" max="2000" value="400" step="10">
+                    </div>
+                    <div class="btn-group w-100" role="group">
+                        <button class="btn btn-outline-secondary btn-sm" onclick="setPreset('lung')">🫁 Lung</button>
+                        <button class="btn btn-outline-secondary btn-sm" onclick="setPreset('soft')">💧 Soft</button>
+                        <button class="btn btn-outline-secondary btn-sm" onclick="setPreset('bone')">🦴 Bone</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 3D Viewer -->
+        <div class="col-lg-9">
+            <div class="card h-100">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <span>🖥️ 3D Volume Renderer</span>
+                    <small id="status" class="text-white fw-bold bg-secondary px-2 py-1 rounded">Ready - Click a series to load</small>
+                </div>
+                <div class="card-body p-0">
+                    <div id="viewport" style="position: relative;"></div>
+                    <div id="debugInfo" class="debug-info d-none"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// === GLOBAL STATE ===
+let scene, camera, renderer, controls, material, mesh, clock, animateId;
+let volumeTexture = null;
+let isRendering = false;
+
+// === PRESETS ===
+const presets = {
+    lung: { center: -500, width: 1500 },
+    soft: { center: 40, width: 400 },
+    bone: { center: 300, width: 1500 }
+};
+
+window.setPreset = (type) => {
+    const preset = presets[type];
+    document.getElementById('windowCenter').value = preset.center;
+    document.getElementById('windowWidth').value = preset.width;
+    updateWL();
+};
+
+// === LOAD STUDIES ===
+async function loadStudies() {
+    const container = document.getElementById('studyList');
+    container.innerHTML = '<div class="text-center py-4 text-muted"><div class="spinner-border me-2"></div>Loading...</div>';
+
+    try {
+        console.log(' Fetching /api/studies/');
+        const res = await fetch('/api/studies/');
+        console.log(' Studies response:', res.status, res.statusText);
+        
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+        }
+        
+        const studies = await res.json();
+        console.log(' Studies loaded:', studies);
+
+        container.innerHTML = '';
+        if (!studies || studies.length === 0) {
+            container.innerHTML = '<div class="text-center py-4 text-muted">📤 No studies. Upload DICOM files first.</div>';
+            return;
+        }
+
+        studies.forEach((study, studyIdx) => {
+            // Study header
+            const studyHeader = document.createElement('div');
+            studyHeader.className = 'list-group-item list-group-item-secondary fw-bold small p-2';
+            studyHeader.innerHTML = `👤 Patient: ${study.patient_id || 'NOID'}<br><small>${study.study_instance_uid?.slice(-12) || '...'}</small>`;
+            container.appendChild(studyHeader);
+
+            // Series buttons
+            (study.series || []).forEach((ser, serIdx) => {
+                const btn = document.createElement('button');
+                btn.className = 'list-group-item list-group-item-action d-flex justify-content-between align-items-center';
+                btn.innerHTML = `
+                     Series ${ser.id} (${ser.instance_count || '?'} slices)<br>
+                    <small class="text-muted">...${ser.series_instance_uid?.slice(-8)}</small>
+                `;
+                btn.onclick = () => loadSeries(ser.id);
+                container.appendChild(btn);
+            });
+        });
+
+    } catch (error) {
+        console.error('💥 loadStudies failed:', error);
+        container.innerHTML = `<div class="alert alert-danger">❌ Failed to load studies: ${error.message}</div>`;
+    }
+}
+
+// === LOAD SERIES ===
+async function loadSeries(seriesId) {
+    const status = document.getElementById('status');
+    status.textContent = ` Loading series ${seriesId}...`;
+    status.style.color = '#ff0';
+
+    // Clean up previous render
+    if (animateId) cancelAnimationFrame(animateId);
+    if (scene) scene.clear();
+    const viewport = document.getElementById('viewport');
+    while (viewport.firstChild) viewport.removeChild(viewport.firstChild);
+    
+    volumeTexture = null;
+    isRendering = false;
+
+    try {
+        console.log(` Fetching /api/series/${seriesId}/volume/`);
+        const res = await fetch(`/api/series/${seriesId}/volume/`);
+        
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+        }
+        
+        const data = await res.json();
+        console.log(' Volume data received:', data);
+
+        // 1. Decode Base64 → ArrayBuffer
+        const b64 = data.volume_base64;
+        const binaryString = atob(b64);
+        const len = binaryString.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+        }
+        const buffer = bytes.buffer;
+        console.log(' Decoded buffer size:', buffer.byteLength);
+
+        // 2. Parse dimensions
+        const [nx, ny, nz] = data.dimensions;
+        const [sx, sy, sz] = data.spacing;
+        const [ox, oy, oz] = data.origin;
+        const direction = data.direction || [1,0,0, 0,1,0, 0,0,1];
+
+        console.log(` Volume: ${nx}×${ny}×${nz}, spacing: [${sx}, ${sy}, ${sz}]`);
+
+        // 3. Convert Int16 → normalized Float32 for texture
+        const int16Array = new Int16Array(buffer);
+        const float32Array = new Float32Array(int16Array.length);
+        
+        // Normalize to [0, 1] based on typical CT range [-1024, 3071]
+        const minHU = -1024;
+        const maxHU = 3071;
+        
+        for (let i = 0; i < int16Array.length; i++) {
+            float32Array[i] = (int16Array[i] - minHU) / (maxHU - minHU);
+        }
+        
+        console.log(' Normalized to float32, range [0, 1]');
+
+        // 4. Create 3D texture
+        volumeTexture = new THREE.Data3DTexture(float32Array, nx, ny, nz);
+        volumeTexture.format = THREE.RedFormat;
+        volumeTexture.type = THREE.FloatType;
+        volumeTexture.minFilter = THREE.LinearFilter;
+        volumeTexture.magFilter = THREE.LinearFilter;
+        volumeTexture.wrapS = volumeTexture.wrapT = volumeTexture.wrapR = THREE.ClampToEdgeWrapping;
+        volumeTexture.needsUpdate = true;
+        
+        console.log(' 3D Texture created:', volumeTexture);
+
+        // === FIXED SHADERS ===
+        const vertexShader = `
+            varying vec3 vPosition;
+            varying vec3 vNormal;
+            
+            void main() {
+                vPosition = position;
+                vNormal = normalize(normalMatrix * normal);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+        const fragmentShader = `
+            precision highp float;
+            precision highp sampler3D;
+            
+            uniform sampler3D volume;
+            uniform vec2 windowLevel;
+            uniform float stepSize;
+            
+            varying vec3 vPosition;
+            varying vec3 vNormal;
+
+            void main() {
+                // Simple ray direction from camera through fragment
+                vec3 rayDir = normalize(vPosition);
+                
+                // Start from back face, march toward camera
+                vec3 rayPos = (vPosition + 1.0) * 0.5; // Transform [-1,1] to [0,1]
+                vec3 rayStep = -rayDir * stepSize;
+                
+                vec4 color = vec4(0.0);
+                
+                // Ray marching
+                for (int i = 0; i < 256; i++) {
+                    // Bounds check - separate conditions
+                    if (rayPos.x < 0.0 || rayPos.x > 1.0) break;
+                    if (rayPos.y < 0.0 || rayPos.y > 1.0) break;
+                    if (rayPos.z < 0.0 || rayPos.z > 1.0) break;
+                    
+                    // Sample volume
+                    float val = texture(volume, rayPos).r;
+                    
+                    // Denormalize back to HU (reverse the normalization)
+                    float hu = val * 4095.0 - 1024.0;
+                    
+                    // Apply window/level
+                    float normalized = clamp((hu - windowLevel.x) / (windowLevel.y - windowLevel.x), 0.0, 1.0);
+                    
+                    // Transfer function with better opacity
+                    float alpha = normalized * 0.5;
+                    
+                    // Compositing
+                    vec3 sampleColor = vec3(normalized);
+                    color.rgb = color.rgb + (1.0 - color.a) * alpha * sampleColor;
+                    color.a = color.a + (1.0 - color.a) * alpha;
+                    
+                    // Early ray termination
+                    if (color.a > 0.95) break;
+                    
+                    // Step forward
+                    rayPos += rayStep;
+                }
+                
+                // Discard fully transparent pixels
+                if (color.a < 0.05) discard;
+                
+                gl_FragColor = vec4(color.rgb, 1.0);
+            }
+        `;
+
+        // 5. Create scene & volume
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(75, viewport.clientWidth / viewport.clientHeight, 0.1, 10000);
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+        renderer.setClearColor(0x111111, 1);
+        viewport.appendChild(renderer.domElement);
+
+        material = new THREE.ShaderMaterial({
+            uniforms: {
+                volume: { value: volumeTexture },
+                windowLevel: { value: new THREE.Vector2(-500, 500) },
+                stepSize: { value: 0.005 }
+            },
+            vertexShader,
+            fragmentShader,
+            transparent: true,
+            side: THREE.BackSide,
+            depthTest: true,
+            depthWrite: false
+        });
+
+        const geometry = new THREE.BoxGeometry(1, 1, 1);
+        mesh = new THREE.Mesh(geometry, material);
+        
+        // Apply physical scale
+        mesh.scale.set(nx * sx * 0.01, ny * sy * 0.01, nz * sz * 0.01);
+        
+        scene.add(mesh);
+
+        // 6. Camera & controls
+        const box = new THREE.Box3().setFromObject(mesh);
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        camera.position.copy(center).add(new THREE.Vector3(0, 0, Math.max(size.x, size.y, size.z) * 1.5));
+        camera.lookAt(center);
+        
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.1;
+        controls.target.copy(center);
+
+        // 7. Animation loop
+        clock = new THREE.Clock();
+        function animate() {
+            animateId = requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // 8. Resize handler
+        const resizeObserver = new ResizeObserver(() => {
+            const rect = viewport.getBoundingClientRect();
+            camera.aspect = rect.width / rect.height;
+            camera.updateProjectionMatrix();
+            renderer.setSize(rect.width, rect.height);
+        });
+        resizeObserver.observe(viewport);
+
+        status.textContent = ` Series ${seriesId} rendered (${nx}×${ny}×${nz})`;
+        status.style.color = '#0f0';
+        isRendering = true;
+        updateWL(); // Apply initial window/level
+
+        console.log(' 3D Volume rendering active!');
+    } catch (error) {
+        console.error(' loadSeries failed:', error);
+        status.textContent = ` Error: ${error.message}`;
+        status.style.color = 'red';
+        document.getElementById('debugInfo').innerHTML = `<strong>Debug:</strong> ${error.stack}`;
+        document.getElementById('debugInfo').classList.remove('d-none');
+    }
+}
+
+// === WINDOW/LEVEL CONTROL ===
+function updateWL() {
+    const center = parseFloat(document.getElementById('windowCenter').value);
+    const width = parseFloat(document.getElementById('windowWidth').value);
+    
+    document.getElementById('centerValue').textContent = center.toFixed(0);
+    document.getElementById('widthValue').textContent = width.toFixed(0);
+    
+    if (material) {
+        const low = center - width / 2;
+        const high = center + width / 2;
+        material.uniforms.windowLevel.value.set(low, high);
+        material.needsUpdate = true;
+    }
+}
+
+// === UPLOAD HANDLER ===
+async function setupUpload() {
+    const form = document.getElementById('uploadForm');
+    const statusDiv = document.getElementById('uploadStatus');
+    
+    form.onsubmit = async (e) => {
+        e.preventDefault();
+        const files = document.getElementById('dicomFiles').files;
+        
+        if (files.length === 0) {
+            statusDiv.innerHTML = '<div class="alert alert-warning">Please select DICOM files</div>';
+            return;
+        }
+        
+        statusDiv.innerHTML = `<div class="alert alert-info">Uploading ${files.length} files...</div>`;
+        
+        const formData = new FormData(form);
+        try {
+            const res = await fetch('/upload/', { method: 'POST', body: formData });
+            const result = await res.json();
+            
+            if (result.success) {
+                statusDiv.innerHTML = `<div class="alert alert-success">✅ ${result.message}</div>`;
+                setTimeout(() => {
+                    loadStudies();
+                    statusDiv.innerHTML = '';
+                }, 1500);
+            } else {
+                statusDiv.innerHTML = `<div class="alert alert-danger">❌ ${result.message}</div>`;
+            }
+        } catch (err) {
+            statusDiv.innerHTML = `<div class="alert alert-danger">Network error: ${err.message}</div>`;
+        }
+    };
+}
+
+// === INIT ===
+document.addEventListener('DOMContentLoaded', () => {
+    console.log(' DICOM 3D Viewer Initializing...');
+    
+    setupUpload();
+    document.getElementById('refreshStudies').onclick = loadStudies;
+    
+    // Window/Level sliders
+    document.getElementById('windowCenter').oninput = updateWL;
+    document.getElementById('windowWidth').oninput = updateWL;
+    
+    // Load studies on start
+    setTimeout(loadStudies, 500);
+    
+    console.log(' Viewer ready! Upload DICOM files to start.');
+});
+</script>
+</body>
+</html>
